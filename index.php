@@ -87,11 +87,11 @@ function jsonrpc_response($id, array $result): void
  * @param array|null  $data
  * @return never
  */
-function jsonrpc_error($id, int $code, string $message, ?array $data = null): void
+function jsonrpc_error($id, int $code, string $message, ?array $data = null, int $httpStatus = 200): void
 {
     set_security_headers();
     header('Content-Type: application/json');
-    http_response_code(200);
+    http_response_code($httpStatus);
 
     $error = [
         'code'    => $code,
@@ -188,8 +188,8 @@ function resolve_base_dir(string $baseSetting, string $homeDir): string
 
     // Enforce that base_dir cannot escape the home directory.
     if (strpos($full, $homeDir . '/') !== 0 && $full !== $homeDir) {
-        // Fail closed: snap back to home if misconfigured.
-        return $homeDir;
+        // Never broaden access to the entire home for a bad base_dir.
+        throw new RuntimeException('base_dir must be within home');
     }
 
     return $full;
@@ -225,18 +225,32 @@ function resolve_path(string $input, string $baseDir, string $homeDir): string
 
     $full = canonicalize_path($full);
 
-    // For existing paths, use realpath() to resolve symlinks and verify true location
-    if (file_exists($full) || is_link($full)) {
-        $real = realpath($full);
-        if ($real !== false) {
-            $full = $real;
-        } else {
-            // If realpath fails on a symlink, it might be a broken symlink
-            // or pointing outside accessible areas - reject it
-            if (is_link($full)) {
-                throw new RuntimeException('Cannot resolve symlink target');
-            }
+    // Check the lexical path as well as its physical target: an alias must not
+    // make ~/.ssh or ~/.mcp_vibeshell.ini reachable through another name.
+    if (is_protected_path($full, $homeDir)) {
+        throw new RuntimeException('Protected path is not accessible');
+    }
+
+    // Resolve the closest EXISTING ancestor, not merely the target itself.
+    // A new file under a symlinked parent must not escape the allowed roots.
+    $ancestor = $full;
+    $missing = [];
+    while (!file_exists($ancestor) && !is_link($ancestor)) {
+        $parent = dirname($ancestor);
+        if ($parent === $ancestor) {
+            throw new RuntimeException('Cannot resolve path ancestor');
         }
+        array_unshift($missing, basename($ancestor));
+        $ancestor = $parent;
+    }
+    $realAncestor = realpath($ancestor);
+    if ($realAncestor === false) {
+        throw new RuntimeException('Cannot resolve path or symlink target');
+    }
+    $full = canonicalize_path($realAncestor . (empty($missing) ? '' : '/' . implode('/', $missing)));
+
+    if (is_protected_path($full, $homeDir)) {
+        throw new RuntimeException('Protected path is not accessible');
     }
 
     $allowedRoots = [$baseDir, $homeDir . '/logs'];
@@ -269,7 +283,9 @@ function load_config_or_fail($id): array
             $id,
             -32000,
             'CONFIG_MISSING: ~/.mcp_vibeshell.ini not found or not readable. ' .
-            'Create it in your home directory with [vibeshell] section containing token and base_dir.'
+            'Create it in your home directory with [vibeshell] section containing token and base_dir.',
+            null,
+            503
         );
     }
 
@@ -278,13 +294,19 @@ function load_config_or_fail($id): array
         jsonrpc_error(
             $id,
             -32001,
-            'CONFIG_PARSE_ERROR: missing [vibeshell] section or invalid INI'
+            'CONFIG_PARSE_ERROR: missing [vibeshell] section or invalid INI',
+            null,
+            503
         );
     }
 
     $section = $config['vibeshell'];
     $token = isset($section['token']) ? trim((string)$section['token']) : '';
     $baseSetting = isset($section['base_dir']) ? trim((string)$section['base_dir']) : '~';
+
+    if ($token === '') {
+        jsonrpc_error($id, -32002, 'CONFIG_INVALID: [vibeshell] token must be non-empty', null, 503);
+    }
 
     $shellSettings = [
         'enabled'     => isset($section['shell_enabled']) ? (bool)$section['shell_enabled'] : false,
@@ -294,13 +316,17 @@ function load_config_or_fail($id): array
     ];
 
     $homeDir = determine_home_dir();
-    $baseDir = resolve_base_dir($baseSetting, $homeDir);
+    try {
+        $baseDir = resolve_base_dir($baseSetting, $homeDir);
+    } catch (RuntimeException $e) {
+        jsonrpc_error($id, -32002, 'CONFIG_INVALID: ' . $e->getMessage(), null, 503);
+    }
 
     return [$homeDir, $baseDir, $token, $shellSettings];
 }
 
 /**
- * Enforce Bearer token auth if token is configured.
+ * Enforce mandatory Bearer token authentication.
  *
  * @param string $expectedToken
  * @param mixed  $id
@@ -309,8 +335,7 @@ function enforce_auth_or_fail(string $expectedToken, $id): void
 {
     $expectedToken = trim($expectedToken);
     if ($expectedToken === '') {
-        // No token configured => auth disabled.
-        return;
+        jsonrpc_error($id, -32002, 'CONFIG_INVALID: [vibeshell] token must be non-empty', null, 503);
     }
 
     $authHeader = null;
@@ -328,17 +353,17 @@ function enforce_auth_or_fail(string $expectedToken, $id): void
     }
 
     if ($authHeader === null || $authHeader === '') {
-        jsonrpc_error($id, -32001, 'Unauthorized: missing Authorization header');
+        jsonrpc_error($id, -32001, 'Unauthorized: missing Authorization header', null, 401);
     }
 
     if (!preg_match('/^Bearer\s+(.+)$/i', $authHeader, $m)) {
-        jsonrpc_error($id, -32001, 'Unauthorized: expected Bearer token in Authorization header');
+        jsonrpc_error($id, -32001, 'Unauthorized: expected Bearer token in Authorization header', null, 401);
     }
 
     $token = trim($m[1]);
 
     if (!hash_equals($expectedToken, $token)) {
-        jsonrpc_error($id, -32001, 'Unauthorized: invalid token');
+        jsonrpc_error($id, -32001, 'Unauthorized: invalid token', null, 401);
     }
 }
 
@@ -377,7 +402,7 @@ function handle_initialize($id, array $params): void
         ],
         'serverInfo'      => [
             'name'    => 'mcp-vibeshell',
-            'version' => '0.1.0',
+            'version' => '0.1.1',
         ],
     ];
 
@@ -749,6 +774,10 @@ function get_tools_definition(): array
  */
 function tool_ok_result(array $payload): array
 {
+    // Do not turn a structured MCP tool error into a successful nested result.
+    if (($payload['isError'] ?? false) === true && isset($payload['content'])) {
+        return $payload;
+    }
     return [
         'content' => [
             [
@@ -855,6 +884,12 @@ function fs_list_tool(string $homeDir, string $baseDir, array $args): array
             }
 
             $fullEntry = $dir . '/' . $entry;
+            try {
+                // Includes protected-path and allowed-root checks.
+                resolve_path($fullEntry, $baseDir, $homeDir);
+            } catch (RuntimeException $e) {
+                continue;
+            }
             $isDir = is_dir($fullEntry);
             $stat = @stat($fullEntry) ?: [];
 
@@ -875,7 +910,7 @@ function fs_list_tool(string $homeDir, string $baseDir, array $args): array
                     : null,
             ];
 
-            if ($isDir && $recursive && count($items) < $maxItems) {
+            if ($isDir && !is_link($fullEntry) && $recursive && count($items) < $maxItems) {
                 $stack[] = $fullEntry;
             }
 
@@ -925,6 +960,9 @@ function fs_read_tool(string $homeDir, string $baseDir, array $args): array
         return tool_error_result($e->getMessage(), ['path' => $pathArg]);
     }
 
+    if (is_protected_path($full, $homeDir)) {
+        return tool_error_result('Cannot read protected file', ['path' => $pathArg]);
+    }
     if (!is_file($full)) {
         return tool_error_result('Not a file or not found', [
             'path'    => $pathArg,
@@ -982,6 +1020,29 @@ function is_protected_path(string $path, string $homeDir): bool
         }
     }
     
+    return false;
+}
+
+/**
+ * Is this path itself a protected entry, or an ancestor containing one?
+ * Recursive deletes and directory moves must not carry protected children.
+ */
+function contains_protected_path(string $path, string $homeDir): bool
+{
+    $homeDir = rtrim($homeDir, '/');
+    $protected = [
+        $homeDir . '/.mcp_vibeshell.ini',
+        $homeDir . '/.bashrc',
+        $homeDir . '/.bash_profile',
+        $homeDir . '/.profile',
+        $homeDir . '/.ssh',
+        $homeDir . '/.gnupg',
+    ];
+    foreach ($protected as $entry) {
+        if ($path === $entry || strpos($path, $entry . '/') === 0 || strpos($entry, rtrim($path, '/') . '/') === 0) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1081,8 +1142,8 @@ function fs_move_tool(string $homeDir, string $baseDir, array $args): array
         ]);
     }
 
-    // Protect sensitive files from being moved or overwritten
-    if (is_protected_path($src, $homeDir) || is_protected_path($dst, $homeDir)) {
+    // Also block moves of an ancestor containing protected content.
+    if (contains_protected_path($src, $homeDir) || contains_protected_path($dst, $homeDir)) {
         return tool_error_result('Cannot move to/from protected path', [
             'from' => $fromArg,
             'to'   => $toArg,
@@ -1194,8 +1255,8 @@ function fs_delete_tool(string $homeDir, string $baseDir, array $args): array
         return tool_error_result($e->getMessage(), ['path' => $pathArg]);
     }
 
-    // Protect sensitive files from deletion
-    if (is_protected_path($full, $homeDir)) {
+    // Block removal of the entire home or other ancestor of protected entries.
+    if (contains_protected_path($full, $homeDir)) {
         return tool_error_result('Cannot delete protected path', [
             'path' => $pathArg,
         ]);
@@ -1300,6 +1361,9 @@ function fs_read_lines_tool(string $homeDir, string $baseDir, array $args): arra
         return tool_error_result($e->getMessage(), ['path' => $pathArg]);
     }
 
+    if (is_protected_path($full, $homeDir)) {
+        return tool_error_result('Cannot read protected file', ['path' => $pathArg]);
+    }
     if (!is_file($full)) {
         return tool_error_result('Not a file or not found', [
             'path'    => $pathArg,
@@ -1554,6 +1618,11 @@ function fs_patch_tool(string $homeDir, string $baseDir, array $args): array
     // Create backup if requested
     if ($backup) {
         $backupPath = $full . '.bak';
+        try {
+            $backupPath = resolve_path($backupPath, $baseDir, $homeDir);
+        } catch (RuntimeException $e) {
+            return tool_error_result('Cannot create backup at protected or disallowed path', ['path' => $pathArg]);
+        }
         if (!@copy($full, $backupPath)) {
             return tool_error_result('Failed to create backup', ['backup_path' => $backupPath]);
         }
@@ -1754,6 +1823,9 @@ function fs_diff_tool(string $homeDir, string $baseDir, array $args): array
         return tool_error_result($e->getMessage(), ['path' => $pathArg]);
     }
 
+    if (is_protected_path($full, $homeDir)) {
+        return tool_error_result('Cannot read protected file', ['path' => $pathArg]);
+    }
     if (!is_file($full) || !is_readable($full)) {
         return tool_error_result('File not found or not readable', [
             'path'    => $pathArg,
@@ -1776,6 +1848,9 @@ function fs_diff_tool(string $homeDir, string $baseDir, array $args): array
             return tool_error_result($e->getMessage(), ['path2' => $path2Arg]);
         }
 
+        if (is_protected_path($full2, $homeDir)) {
+            return tool_error_result('Cannot read protected file', ['path2' => $path2Arg]);
+        }
         if (!is_file($full2) || !is_readable($full2)) {
             return tool_error_result('Second file not found or not readable', [
                 'path2'   => $path2Arg,
@@ -1871,6 +1946,9 @@ function fs_tail_tool(string $homeDir, string $baseDir, array $args): array
         return tool_error_result($e->getMessage(), ['path' => $pathArg]);
     }
 
+    if (is_protected_path($full, $homeDir)) {
+        return tool_error_result('Cannot read protected file', ['path' => $pathArg]);
+    }
     if (!is_file($full)) {
         return tool_error_result('Not a file or not found', [
             'path'    => $pathArg,
@@ -1985,11 +2063,22 @@ function fs_search_tool(string $homeDir, string $baseDir, array $args): array
                 }
 
                 $fullEntry = $dir . '/' . $entry;
+                try {
+                    resolve_path($fullEntry, $baseDir, $homeDir);
+                } catch (RuntimeException $e) {
+                    continue;
+                }
                 if (is_dir($fullEntry)) {
-                    $stack[] = $fullEntry;
+                    // Never recurse into symlinks: avoids cycles and hidden paths.
+                    if (!is_link($fullEntry)) {
+                        $stack[] = $fullEntry;
+                    }
                     continue;
                 }
 
+                if (is_link($fullEntry)) {
+                    continue;
+                }
                 if (!empty($extensions)) {
                     $ext = strtolower((string)pathinfo($fullEntry, PATHINFO_EXTENSION));
                     if ($ext === '' || !in_array($ext, $extensions, true)) {
@@ -2312,18 +2401,15 @@ function handle_mcp_jsonrpc(array $rpc): void
     $method = $rpc['method'];
     $params = isset($rpc['params']) && is_array($rpc['params']) ? $rpc['params'] : [];
 
-    // Notifications (no id): we just accept and return HTTP 202 with no body.
+    // Authenticate every request, including notifications without an id.
+    [$homeDir, $baseDir, $token, $shellSettings] = load_config_or_fail($id);
+    enforce_auth_or_fail($token, $id);
+
     if (!$hasId) {
-        // We specifically support notifications/initialized but ignore others.
-        // Per spec, this is enough to let clients proceed. :contentReference[oaicite:1]{index=1}
         http_response_code(202);
         header('Content-Length: 0');
         return;
     }
-
-    // For all requests with an id, we enforce config + auth (including initialize).
-    [$homeDir, $baseDir, $token, $shellSettings] = load_config_or_fail($id);
-    enforce_auth_or_fail($token, $id);
 
     switch ($method) {
         case 'initialize':
@@ -2460,7 +2546,9 @@ if ($method === 'POST' && !check_rate_limit()) {
 }
 
 if ($method === 'GET') {
-    // Satisfy SSE-capable MCP clients that try to open a GET stream.
+    // Even the idle SSE endpoint requires valid configuration and authentication.
+    [$homeDir, $baseDir, $token, $shellSettings] = load_config_or_fail(null);
+    enforce_auth_or_fail($token, null);
     handle_sse_get();
     exit;
 }
