@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-
+umask(0022);
 ini_set('display_errors', '0');
 error_reporting(0);
 
@@ -1079,9 +1079,10 @@ function fs_write_tool(string $homeDir, string $baseDir, array $args): array
     $dir = dirname($full);
     if (!is_dir($dir)) {
         if ($mkdirs) {
-            if (!@mkdir($dir, 0770, true) && !is_dir($dir)) {
+            if (!@mkdir($dir, 0755, true) && !is_dir($dir)) {
                 return tool_error_result('Failed to create parent directory', ['dir' => $dir]);
             }
+            @chmod($dir, 0755);   // 新增：mkdir 的 mode 会被 umask 削减，显式兜底
         } else {
             return tool_error_result('Parent directory does not exist', ['dir' => $dir]);
         }
@@ -1106,6 +1107,8 @@ function fs_write_tool(string $homeDir, string $baseDir, array $args): array
             'resolved'=> $full,
         ]);
     }
+
+    @chmod($full, 0644);   // 新增：保证 other 可读，nginx 才读得到
 
     return [
         'path'          => $pathArg,
@@ -1167,11 +1170,12 @@ function fs_move_tool(string $homeDir, string $baseDir, array $args): array
     $dstDir = dirname($dst);
     if (!is_dir($dstDir)) {
         if ($mkdirs) {
-            if (!@mkdir($dstDir, 0770, true) && !is_dir($dstDir)) {
+            if (!@mkdir($dstDir, 0755, true) && !is_dir($dstDir)) {
                 return tool_error_result('Failed to create destination parent directory', [
                     'parent' => $dstDir,
                 ]);
             }
+            @chmod($dstDir, 0755);   // 新增
         } else {
             return tool_error_result('Destination parent directory does not exist', [
                 'parent' => $dstDir,
