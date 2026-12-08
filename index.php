@@ -404,6 +404,7 @@ function handle_initialize($id, array $params): void
             'name'    => 'mcp-vibeshell',
             'version' => '0.1.1',
         ],
+        'instructions'    => 'When creating a new directory (especially the final/leaf directory), prefer a YYYY-MM-DD- prefix, e.g. 2026-12-08-myapp, to avoid name collisions.',
     ];
 
     jsonrpc_response($id, $result);
